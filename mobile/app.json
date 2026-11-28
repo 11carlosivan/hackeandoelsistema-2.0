@@ -72,6 +72,12 @@
     "experiments": {
       "typedRoutes": true
     },
+    "runtimeVersion": {
+      "policy": "appVersion"
+    },
+    "updates": {
+      "url": "https://u.expo.dev/06876c67-366e-40ba-8d8d-c2fa5d9a3eea"
+    },
     "owner": "hesdevs-team",
     "extra": {
       "eas": {

@@ -3,18 +3,29 @@ import { View, Text, StyleSheet, ScrollView, Image, TouchableOpacity, ActivityIn
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useLocalSearchParams, useRouter } from 'expo-router';
 import { useTheme } from '@/context/ThemeContext';
+import { useNotification } from '@/context/NotificationContext';
 import { fetchPostBySlug, Post, registerPostShare } from '@/services/api';
+import {
+  isArticleSavedOffline,
+  saveArticleOffline,
+  removeOfflineArticle,
+  getOfflineArticle,
+} from '@/services/offlineStorage';
 import { GutenbergRenderer } from '@/components/GutenbergRenderer';
 import { EngagementBar } from '@/components/EngagementBar';
 import { CommentSection } from '@/components/CommentSection';
-import { ArrowLeft, Share2, Clock, User, Quote, ShieldCheck, Mail, ExternalLink } from 'lucide-react-native';
+import { ArrowLeft, Share2, Clock, User, Quote, ShieldCheck, Mail, ExternalLink, Download, Check, WifiOff } from 'lucide-react-native';
 
 export default function ArticleDetailScreen() {
   const { slug, id } = useLocalSearchParams<{ slug: string; id?: string }>();
   const { colors } = useTheme();
+  const { toast } = useNotification();
   const router = useRouter();
   const [post, setPost] = useState<Post | null>(null);
   const [loading, setLoading] = useState(true);
+  const [isOfflineSaved, setIsOfflineSaved] = useState(false);
+  const [offlineSaving, setOfflineSaving] = useState(false);
+  const [isLoadedOffline, setIsLoadedOffline] = useState(false);
   const scrollViewRef = useRef<ScrollView>(null);
   const commentsLayoutY = useRef(0);
 
@@ -22,16 +33,62 @@ export default function ArticleDetailScreen() {
     if (slug || id) {
       setLoading(true);
       setPost(null);
+      setIsLoadedOffline(false);
       scrollViewRef.current?.scrollTo({ y: 0, animated: false });
-      fetchPostBySlug(slug, id).then((data) => {
-        setPost(data);
-        setLoading(false);
-      }).catch((err) => {
-        console.warn('[Article] Error loading article by slug/id:', slug, id, err);
-        setLoading(false);
-      });
+
+      const targetKey = (slug || id) as string;
+      isArticleSavedOffline(targetKey).then(setIsOfflineSaved);
+
+      fetchPostBySlug(slug, id)
+        .then((data) => {
+          if (data) {
+            setPost(data);
+            isArticleSavedOffline(data.slug || data.id).then(setIsOfflineSaved);
+          } else {
+            // If API returned null, fallback to offline storage
+            getOfflineArticle(targetKey).then((offlinePost) => {
+              if (offlinePost) {
+                setPost(offlinePost as any);
+                setIsOfflineSaved(true);
+                setIsLoadedOffline(true);
+              }
+            });
+          }
+          setLoading(false);
+        })
+        .catch(async (err) => {
+          console.warn('[Article] Error loading article from network, checking offline storage:', slug, id, err);
+          const offlinePost = await getOfflineArticle(targetKey);
+          if (offlinePost) {
+            setPost(offlinePost as any);
+            setIsOfflineSaved(true);
+            setIsLoadedOffline(true);
+          }
+          setLoading(false);
+        });
     }
   }, [slug, id]);
+
+  const handleToggleOffline = async () => {
+    if (!post || offlineSaving) return;
+    setOfflineSaving(true);
+    try {
+      if (isOfflineSaved) {
+        await removeOfflineArticle(post.slug || post.id);
+        setIsOfflineSaved(false);
+        toast.info('Artículo eliminado', 'Se quitó de las descargas para lectura offline');
+      } else {
+        await saveArticleOffline(post);
+        setIsOfflineSaved(true);
+        toast.success('Descargado offline', 'Ahora puedes leer este artículo sin conexión a internet');
+      }
+    } catch (err) {
+      console.warn('[Offline] Error toggling offline save:', err);
+      toast.error('Error', 'No se pudo guardar el artículo offline');
+    } finally {
+      setOfflineSaving(false);
+    }
+  };
 
   const handleShare = async () => {
     if (post) {
@@ -62,10 +119,39 @@ export default function ArticleDetailScreen() {
         <Text style={[styles.headerTitle, { color: colors.text }]} numberOfLines={1}>
           {post?.title || 'Noticia'}
         </Text>
-        <TouchableOpacity style={styles.shareBtn} onPress={handleShare} activeOpacity={0.7}>
-          <Share2 size={18} color={colors.text} />
-        </TouchableOpacity>
+        <View style={styles.headerRightActions}>
+          <TouchableOpacity
+            style={[
+              styles.headerActionBtn,
+              isOfflineSaved && { backgroundColor: 'rgba(22, 163, 74, 0.15)', borderColor: '#16A34A' },
+            ]}
+            onPress={handleToggleOffline}
+            activeOpacity={0.7}
+            disabled={offlineSaving}
+          >
+            {offlineSaving ? (
+              <ActivityIndicator size="small" color={colors.primary} />
+            ) : isOfflineSaved ? (
+              <Check size={18} color="#16A34A" />
+            ) : (
+              <Download size={18} color={colors.text} />
+            )}
+          </TouchableOpacity>
+          <TouchableOpacity style={styles.headerActionBtn} onPress={handleShare} activeOpacity={0.7}>
+            <Share2 size={18} color={colors.text} />
+          </TouchableOpacity>
+        </View>
       </View>
+
+      {/* Banner if loaded in offline mode */}
+      {isLoadedOffline ? (
+        <View style={[styles.offlineBanner, { backgroundColor: '#1E293B', borderBottomColor: '#334155' }]}>
+          <WifiOff size={14} color="#38BDF8" style={{ marginRight: 6 }} />
+          <Text style={styles.offlineBannerText}>
+            Modo sin conexión • Mostrando versión guardada en el dispositivo
+          </Text>
+        </View>
+      ) : null}
 
       {loading ? (
         <View style={styles.loadingBox}>
@@ -79,12 +165,21 @@ export default function ArticleDetailScreen() {
           keyboardVerticalOffset={Platform.OS === 'ios' ? 64 : 0}
         >
           <ScrollView ref={scrollViewRef} contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">
-          {/* Category Badge */}
-          <View style={[styles.categoryBadge, { backgroundColor: post.isOpinion ? colors.badgeOpinionBg : colors.inputBackground }]}>
-            {post.isOpinion ? <Quote size={12} color={colors.primary} style={{ marginRight: 4 }} /> : null}
-            <Text style={[styles.categoryText, { color: post.isOpinion ? colors.badgeOpinionText : colors.primary }]}>
-              {post.category?.toUpperCase()}
-            </Text>
+          {/* Category Badge & Offline status */}
+          <View style={styles.badgeRow}>
+            <View style={[styles.categoryBadge, { backgroundColor: post.isOpinion ? colors.badgeOpinionBg : colors.inputBackground }]}>
+              {post.isOpinion ? <Quote size={12} color={colors.primary} style={{ marginRight: 4 }} /> : null}
+              <Text style={[styles.categoryText, { color: post.isOpinion ? colors.badgeOpinionText : colors.primary }]}>
+                {post.category?.toUpperCase() || 'NOTICIAS'}
+              </Text>
+            </View>
+
+            {isOfflineSaved ? (
+              <View style={[styles.savedOfflineBadge, { backgroundColor: 'rgba(22, 163, 74, 0.12)' }]}>
+                <Check size={11} color="#16A34A" style={{ marginRight: 4 }} />
+                <Text style={styles.savedOfflineText}>Guardado Offline</Text>
+              </View>
+            ) : null}
           </View>
 
           {/* Title */}
@@ -252,8 +347,51 @@ const styles = StyleSheet.create({
     marginHorizontal: 10,
     textAlign: 'center',
   },
-  shareBtn: {
+  headerRightActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  headerActionBtn: {
     padding: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+    borderColor: 'transparent',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  offlineBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 7,
+    paddingHorizontal: 12,
+    borderBottomWidth: 1,
+  },
+  offlineBannerText: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: '#38BDF8',
+  },
+  badgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  savedOfflineBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+    borderWidth: 1,
+    borderColor: 'rgba(22, 163, 74, 0.3)',
+  },
+  savedOfflineText: {
+    fontSize: 10.5,
+    fontWeight: '700',
+    color: '#16A34A',
   },
   loadingBox: {
     flex: 1,

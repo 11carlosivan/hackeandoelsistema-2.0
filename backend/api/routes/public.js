@@ -3746,14 +3746,118 @@ export async function registerPublicRoutes(app) {
     const { q } = searchSchema.parse(request.query || {});
     const queryTerm = (q || '').trim();
 
-    const trends = [
-      { id: '1', tag: 'Arroz', topic: 'Arroz', postsCount: '12.4K', category: 'Economía' },
-      { id: '2', tag: 'PRM', topic: 'PRM', postsCount: '8.2K', category: 'Política' },
-      { id: '3', tag: 'Haití', topic: 'Haití', postsCount: '6.1K', category: 'Internacional' },
-      { id: '4', tag: 'Punta Catalina', topic: 'Punta Catalina', postsCount: '5.8K', category: 'Energía' },
-      { id: '5', tag: 'Elecciones 2028', topic: 'Elecciones 2028', postsCount: '5.1K', category: 'Política' },
-      { id: '6', tag: 'Ciberseguridad', topic: 'Ciberseguridad', postsCount: '3.9K', category: 'Tecnología' },
-    ];
+    let trends = [];
+    if (typeof app.prisma?.tag?.findMany === 'function') {
+      try {
+        const topTags = await app.prisma.tag.findMany({
+          where: {
+            posts: {
+              some: {
+                post: {
+                  status: 'PUBLISHED',
+                  visibility: 'PUBLIC',
+                },
+              },
+            },
+            ...(queryTerm ? { name: { contains: queryTerm } } : {}),
+          },
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            _count: {
+              select: {
+                posts: {
+                  where: {
+                    post: {
+                      status: 'PUBLISHED',
+                      visibility: 'PUBLIC',
+                    },
+                  },
+                },
+              },
+            },
+          },
+          orderBy: {
+            posts: {
+              _count: 'desc',
+            },
+          },
+          take: 15,
+        });
+
+        trends = topTags.map((t) => {
+          const count = t._count?.posts || 0;
+          const formattedCount =
+            count >= 1000
+              ? `${(count / 1000).toFixed(1).replace(/\.0$/, '')}K publicaciones`
+              : `${count} publicaciones`;
+          const topicName = t.name ? t.name.charAt(0).toUpperCase() + t.name.slice(1) : t.slug;
+          return {
+            id: t.id,
+            tag: t.name,
+            topic: topicName,
+            slug: t.slug,
+            postsCount: formattedCount,
+            category: 'Tendencia',
+          };
+        });
+      } catch (err) {
+        request.log?.warn?.({ err }, 'Failed to query dynamic trends from tags');
+      }
+    }
+
+    if (trends.length === 0 && typeof app.prisma?.category?.findMany === 'function') {
+      try {
+        const topCats = await app.prisma.category.findMany({
+          where: {
+            posts: {
+              some: {
+                post: {
+                  status: 'PUBLISHED',
+                  visibility: 'PUBLIC',
+                },
+              },
+            },
+            ...(queryTerm ? { name: { contains: queryTerm } } : {}),
+          },
+          select: {
+            id: true,
+            name: true,
+            slug: true,
+            _count: {
+              select: {
+                posts: true,
+              },
+            },
+          },
+          orderBy: {
+            posts: {
+              _count: 'desc',
+            },
+          },
+          take: 10,
+        });
+
+        trends = topCats.map((c) => {
+          const count = c._count?.posts || 0;
+          const formattedCount =
+            count >= 1000
+              ? `${(count / 1000).toFixed(1).replace(/\.0$/, '')}K publicaciones`
+              : `${count} publicaciones`;
+          return {
+            id: c.id,
+            tag: c.name,
+            topic: c.name,
+            slug: c.slug,
+            postsCount: formattedCount,
+            category: 'Categoría',
+          };
+        });
+      } catch (err) {
+        request.log?.warn?.({ err }, 'Failed to query dynamic trends from categories');
+      }
+    }
 
     let users = [];
     if (typeof app.prisma?.user?.findMany === 'function') {
@@ -3769,7 +3873,8 @@ export async function registerPublicRoutes(app) {
               }
             : {}),
         },
-        take: 10,
+        orderBy: { createdAt: 'desc' },
+        take: 200,
         include: { profile: true, avatarMedia: true },
       });
     }
@@ -3779,7 +3884,7 @@ export async function registerPublicRoutes(app) {
         trends,
         users: users.map((u) => ({
           id: u.id,
-          displayName: u.displayName,
+          displayName: u.displayName || u.username || 'Usuario HES',
           username: u.username,
           bio: u.profile?.bio || 'Miembro de la comunidad HES',
           avatarUrl: resolveAvatarUrl(u.profile?.avatarUrl || u.avatarMedia?.url || null),

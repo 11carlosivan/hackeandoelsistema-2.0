@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -9,6 +9,7 @@ import {
   ActivityIndicator,
   Image,
   ScrollView,
+  RefreshControl,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -45,53 +46,33 @@ export default function SearchScreen() {
   const [activeTab, setActiveTab] = useState<'all' | 'news' | 'users' | 'topics'>('all');
   const [postResults, setPostResults] = useState<Post[]>([]);
   const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [initialLoading, setInitialLoading] = useState(true);
 
-  // Overview data
-  const [trends, setTrends] = useState<any[]>([
-    { id: '1', tag: 'Arroz', topic: 'Arroz', postsCount: '12.4K publicaciones', category: 'Economía' },
-    { id: '2', tag: 'PRM', topic: 'PRM', postsCount: '8.2K publicaciones', category: 'Política' },
-    { id: '3', tag: 'Haití', topic: 'Haití', postsCount: '6.1K publicaciones', category: 'Internacional' },
-    { id: '4', tag: 'Punta Catalina', topic: 'Punta Catalina', postsCount: '5.8K publicaciones', category: 'Energía' },
-    { id: '5', tag: 'Elecciones 2028', topic: 'Elecciones 2028', postsCount: '5.1K publicaciones', category: 'Política' },
-  ]);
+  // Dynamic overview data from API (no mock data)
+  const [trends, setTrends] = useState<any[]>([]);
+  const [usersList, setUsersList] = useState<any[]>([]);
 
-  const [usersList, setUsersList] = useState<any[]>([
-    {
-      id: 'maria-lopez',
-      displayName: 'María López',
-      username: 'mlopez',
-      bio: 'Analista de política internacional.',
-      avatarUrl: 'https://images.unsplash.com/photo-1544005313-94ddf0286df2?w=120&auto=format&fit=crop&q=80',
-      isFollowing: false,
-    },
-    {
-      id: 'carlos-m',
-      displayName: 'Carlos M.',
-      username: 'carlosm',
-      bio: 'Periodista de investigación económica.',
-      avatarUrl: 'https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=120&auto=format&fit=crop&q=80',
-      isFollowing: false,
-    },
-    {
-      id: 'ana-torres',
-      displayName: 'Ana Torres',
-      username: 'anatorres',
-      bio: 'Activista cívica y columnista.',
-      avatarUrl: 'https://images.unsplash.com/photo-1517841905240-472988babdf9?w=120&auto=format&fit=crop&q=80',
-      isFollowing: false,
-    },
-  ]);
-
-  useEffect(() => {
-    fetchSearchOverview().then((data) => {
-      if (data?.trends && data.trends.length > 0) {
+  const loadOverview = useCallback(async (searchTerm?: string) => {
+    try {
+      const data = await fetchSearchOverview(searchTerm);
+      if (data?.trends) {
         setTrends(data.trends);
       }
-      if (data?.users && data.users.length > 0) {
+      if (data?.users) {
         setUsersList(data.users);
       }
-    });
+    } catch (err) {
+      console.warn('[Search] Error fetching search overview:', err);
+    } finally {
+      setInitialLoading(false);
+      setRefreshing(false);
+    }
   }, []);
+
+  useEffect(() => {
+    loadOverview();
+  }, [loadOverview]);
 
   useEffect(() => {
     if (params.q !== undefined) {
@@ -107,13 +88,25 @@ export default function SearchScreen() {
 
     const timer = setTimeout(async () => {
       setLoading(true);
-      const data = await fetchPublicPosts({ q: query.trim(), limit: 20 });
-      setPostResults(data);
+      const [postsData] = await Promise.all([
+        fetchPublicPosts({ q: query.trim(), limit: 20 }),
+        loadOverview(query.trim()),
+      ]);
+      setPostResults(postsData);
       setLoading(false);
     }, 350);
 
     return () => clearTimeout(timer);
-  }, [query]);
+  }, [query, loadOverview]);
+
+  const handleRefresh = async () => {
+    setRefreshing(true);
+    await loadOverview(query.trim() || undefined);
+    if (query.trim()) {
+      const posts = await fetchPublicPosts({ q: query.trim(), limit: 20 });
+      setPostResults(posts);
+    }
+  };
 
   const handleFollowToggle = async (userId: string) => {
     if (!token) {
@@ -130,6 +123,7 @@ export default function SearchScreen() {
 
   const handleTrendClick = (trendName: string) => {
     setQuery(trendName);
+    setActiveTab('news');
   };
 
   const filteredUsers = usersList.filter((u) => {
@@ -177,7 +171,7 @@ export default function SearchScreen() {
             { key: 'all', label: 'Todos' },
             { key: 'news', label: 'Noticias' },
             { key: 'users', label: 'Usuarios' },
-            { key: 'topics', label: 'Temas' },
+            { key: 'topics', label: 'Tendencias' },
           ].map((tab) => {
             const isSelected = activeTab === tab.key;
             return (
@@ -201,10 +195,12 @@ export default function SearchScreen() {
         </View>
 
         {/* Main Content Area */}
-        {loading ? (
+        {loading || (initialLoading && !refreshing) ? (
           <View style={styles.loadingBox}>
             <ActivityIndicator size="large" color={colors.primary} />
-            <Text style={[styles.loadingText, { color: colors.textMuted }]}>Buscando...</Text>
+            <Text style={[styles.loadingText, { color: colors.textMuted }]}>
+              {loading ? 'Buscando...' : 'Cargando información...'}
+            </Text>
           </View>
         ) : query.trim() && activeTab === 'news' ? (
           <FlatList
@@ -222,42 +218,68 @@ export default function SearchScreen() {
             }
           />
         ) : (
-          <ScrollView contentContainerStyle={styles.scrollPadding} keyboardShouldPersistTaps="handled">
+          <ScrollView
+            contentContainerStyle={styles.scrollPadding}
+            keyboardShouldPersistTaps="handled"
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={handleRefresh}
+                tintColor={colors.primary}
+                colors={[colors.primary]}
+              />
+            }
+          >
             {/* TENDENCIAS SECTION */}
             {(activeTab === 'all' || activeTab === 'topics') && (
               <View style={styles.sectionBlock}>
                 <View style={styles.sectionHeader}>
                   <View style={styles.sectionTitleRow}>
                     <Flame size={16} color="#DC2626" style={{ marginRight: 6 }} />
-                    <Text style={[styles.sectionTitle, { color: colors.text }]}>Tendencias</Text>
+                    <Text style={[styles.sectionTitle, { color: colors.text }]}>Tendencias Populares</Text>
                   </View>
-                  <Text style={[styles.verMasText, { color: colors.primary }]}>Ver más</Text>
+                  {filteredTrends.length > 5 && activeTab === 'all' && (
+                    <TouchableOpacity onPress={() => setActiveTab('topics')}>
+                      <Text style={[styles.verMasText, { color: colors.primary }]}>Ver todas</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
 
-                <View style={[styles.sectionCard, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}>
-                  {filteredTrends.map((t, idx) => (
-                    <TouchableOpacity
-                      key={t.id || idx}
-                      style={[
-                        styles.trendRow,
-                        idx < filteredTrends.length - 1 && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border },
-                      ]}
-                      onPress={() => handleTrendClick(t.topic || t.tag)}
-                      activeOpacity={0.7}
-                    >
-                      <View style={styles.trendLeft}>
-                        <Text style={[styles.trendIndex, { color: colors.textMuted }]}>{idx + 1}</Text>
-                        <View>
-                          <Text style={[styles.trendTopic, { color: colors.text }]}>{t.topic || t.tag}</Text>
-                          <Text style={[styles.trendCount, { color: colors.textMuted }]}>
-                            {t.postsCount || '12.4K publicaciones'}
-                          </Text>
+                {filteredTrends.length === 0 ? (
+                  <View style={[styles.emptyCard, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}>
+                    <Text style={[styles.emptySectionText, { color: colors.textMuted }]}>
+                      No se encontraron temas en tendencia
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={[styles.sectionCard, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}>
+                    {(activeTab === 'topics' ? filteredTrends : filteredTrends.slice(0, 6)).map((t, idx) => (
+                      <TouchableOpacity
+                        key={t.id || idx}
+                        style={[
+                          styles.trendRow,
+                          idx < (activeTab === 'topics' ? filteredTrends.length : Math.min(filteredTrends.length, 6)) - 1 && {
+                            borderBottomWidth: StyleSheet.hairlineWidth,
+                            borderBottomColor: colors.border,
+                          },
+                        ]}
+                        onPress={() => handleTrendClick(t.tag || t.topic)}
+                        activeOpacity={0.7}
+                      >
+                        <View style={styles.trendLeft}>
+                          <Text style={[styles.trendIndex, { color: colors.primary }]}>#{idx + 1}</Text>
+                          <View>
+                            <Text style={[styles.trendTopic, { color: colors.text }]}>{t.topic || t.tag}</Text>
+                            <Text style={[styles.trendCount, { color: colors.textMuted }]}>
+                              {t.postsCount || 'Publicaciones destacadas'}
+                            </Text>
+                          </View>
                         </View>
-                      </View>
-                      <ChevronRight size={16} color={colors.textMuted} />
-                    </TouchableOpacity>
-                  ))}
-                </View>
+                        <ChevronRight size={16} color={colors.textMuted} />
+                      </TouchableOpacity>
+                    ))}
+                  </View>
+                )}
               </View>
             )}
 
@@ -267,61 +289,83 @@ export default function SearchScreen() {
                 <View style={styles.sectionHeader}>
                   <View style={styles.sectionTitleRow}>
                     <Users size={16} color="#DC2626" style={{ marginRight: 6 }} />
-                    <Text style={[styles.sectionTitle, { color: colors.text }]}>Usuarios</Text>
+                    <Text style={[styles.sectionTitle, { color: colors.text }]}>
+                      {activeTab === 'users' ? `Todos los Usuarios Registrados (${filteredUsers.length})` : `Usuarios de la Comunidad (${filteredUsers.length})`}
+                    </Text>
                   </View>
-                  <Text style={[styles.verMasText, { color: colors.primary }]}>Ver más</Text>
+                  {filteredUsers.length > 5 && activeTab === 'all' && (
+                    <TouchableOpacity onPress={() => setActiveTab('users')}>
+                      <Text style={[styles.verMasText, { color: colors.primary }]}>Ver todos</Text>
+                    </TouchableOpacity>
+                  )}
                 </View>
 
-                <View style={[styles.sectionCard, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}>
-                  {filteredUsers.map((u, idx) => (
-                    <View
-                      key={u.id || idx}
-                      style={[
-                        styles.userRow,
-                        idx < filteredUsers.length - 1 && { borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: colors.border },
-                      ]}
-                    >
-                      <TouchableOpacity
-                        style={styles.userInfoCol}
-                        onPress={() => router.push(`/user/${u.id}` as any)}
-                        activeOpacity={0.7}
-                      >
-                        <Image source={{ uri: resolveImageUrl(u.avatarUrl) || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=100' }} style={styles.userAvatar} />
-                        <View style={{ flex: 1 }}>
-                          <Text style={[styles.userDisplayName, { color: colors.text }]} numberOfLines={1}>
-                            {u.displayName}
-                          </Text>
-                          <Text style={[styles.userHandle, { color: colors.textMuted }]}>
-                            @{u.username || 'usuario'}
-                          </Text>
-                          {u.bio ? (
-                            <Text style={[styles.userBio, { color: colors.textMuted }]} numberOfLines={1}>
-                              {u.bio}
-                            </Text>
-                          ) : null}
-                        </View>
-                      </TouchableOpacity>
-
-                      <TouchableOpacity
+                {filteredUsers.length === 0 ? (
+                  <View style={[styles.emptyCard, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}>
+                    <Text style={[styles.emptySectionText, { color: colors.textMuted }]}>
+                      No se encontraron usuarios registrados
+                    </Text>
+                  </View>
+                ) : (
+                  <View style={[styles.sectionCard, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}>
+                    {(activeTab === 'users' ? filteredUsers : filteredUsers.slice(0, 8)).map((u, idx) => (
+                      <View
+                        key={u.id || idx}
                         style={[
-                          styles.followBtn,
-                          {
-                            backgroundColor: u.isFollowing ? colors.inputBackground : colors.primary,
-                            borderColor: u.isFollowing ? colors.border : colors.primary,
+                          styles.userRow,
+                          idx < (activeTab === 'users' ? filteredUsers.length : Math.min(filteredUsers.length, 8)) - 1 && {
+                            borderBottomWidth: StyleSheet.hairlineWidth,
+                            borderBottomColor: colors.border,
                           },
                         ]}
-                        onPress={() => handleFollowToggle(u.id)}
-                        activeOpacity={0.8}
                       >
-                        {u.isFollowing ? (
-                          <Text style={[styles.followBtnText, { color: colors.text }]}>Siguiendo</Text>
-                        ) : (
-                          <Text style={[styles.followBtnText, { color: '#FFFFFF' }]}>Seguir</Text>
-                        )}
-                      </TouchableOpacity>
-                    </View>
-                  ))}
-                </View>
+                        <TouchableOpacity
+                          style={styles.userInfoCol}
+                          onPress={() => router.push(`/user/${u.id}` as any)}
+                          activeOpacity={0.7}
+                        >
+                          <Image
+                            source={{
+                              uri: resolveImageUrl(u.avatarUrl) || 'https://images.unsplash.com/photo-1534528741775-53994a69daeb?w=120',
+                            }}
+                            style={styles.userAvatar}
+                          />
+                          <View style={{ flex: 1 }}>
+                            <Text style={[styles.userDisplayName, { color: colors.text }]} numberOfLines={1}>
+                              {u.displayName || u.username || 'Usuario HES'}
+                            </Text>
+                            <Text style={[styles.userHandle, { color: colors.textMuted }]}>
+                              @{u.username || 'usuario'}
+                            </Text>
+                            {u.bio ? (
+                              <Text style={[styles.userBio, { color: colors.textMuted }]} numberOfLines={1}>
+                                {u.bio}
+                              </Text>
+                            ) : null}
+                          </View>
+                        </TouchableOpacity>
+
+                        <TouchableOpacity
+                          style={[
+                            styles.followBtn,
+                            {
+                              backgroundColor: u.isFollowing ? colors.inputBackground : colors.primary,
+                              borderColor: u.isFollowing ? colors.border : colors.primary,
+                            },
+                          ]}
+                          onPress={() => handleFollowToggle(u.id)}
+                          activeOpacity={0.8}
+                        >
+                          {u.isFollowing ? (
+                            <Text style={[styles.followBtnText, { color: colors.text }]}>Siguiendo</Text>
+                          ) : (
+                            <Text style={[styles.followBtnText, { color: '#FFFFFF' }]}>Seguir</Text>
+                          )}
+                        </TouchableOpacity>
+                      </View>
+                    ))}
+                  </View>
+                )}
               </View>
             )}
 
@@ -422,6 +466,15 @@ const styles = StyleSheet.create({
     borderWidth: 1,
     overflow: 'hidden',
   },
+  emptyCard: {
+    padding: 20,
+    borderRadius: 16,
+    borderWidth: 1,
+    alignItems: 'center',
+  },
+  emptySectionText: {
+    fontSize: 13,
+  },
   trendRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -437,7 +490,7 @@ const styles = StyleSheet.create({
   trendIndex: {
     fontSize: 14,
     fontWeight: '900',
-    width: 18,
+    width: 28,
   },
   trendTopic: {
     fontSize: 14,

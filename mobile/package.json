@@ -23,6 +23,7 @@
     "expo-router": "~57.0.28",
     "expo-status-bar": "~57.0.1",
     "expo-system-ui": "~57.0.4",
+    "expo-updates": "~57.0.29",
     "lucide-react-native": "^0.460.0",
     "react": "19.2.3",
     "react-dom": "19.2.3",

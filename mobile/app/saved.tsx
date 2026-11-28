@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   View,
   Text,
@@ -17,6 +17,14 @@ import { useTheme } from '@/context/ThemeContext';
 import { useAuth } from '@/context/AuthContext';
 import { fetchSavedPosts, togglePostSave } from '@/services/api';
 import {
+  getOfflineArticles,
+  removeOfflineArticle,
+  clearOfflineArticles,
+  getOfflineStorageEstimate,
+  subscribeToOfflineChanges,
+  OfflineArticle,
+} from '@/services/offlineStorage';
+import {
   Bookmark,
   ChevronRight,
   Trash2,
@@ -26,6 +34,9 @@ import {
   Video,
   BarChart2,
   Clock,
+  Download,
+  WifiOff,
+  HardDrive,
 } from 'lucide-react-native';
 
 export default function SavedScreen() {
@@ -33,16 +44,36 @@ export default function SavedScreen() {
   const { token } = useAuth();
   const router = useRouter();
 
-  const [activeTab, setActiveTab] = useState<'news' | 'posts' | 'videos' | 'polls'>('news');
+  const [activeTab, setActiveTab] = useState<'offline' | 'news' | 'posts' | 'videos' | 'polls'>('offline');
   const [savedItems, setSavedItems] = useState<any[]>([]);
+  const [offlineArticles, setOfflineArticles] = useState<OfflineArticle[]>([]);
+  const [storageEstimate, setStorageEstimate] = useState<string>('0 KB');
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
 
-  const loadSaved = async () => {
-    if (!token) {
+  const loadOffline = useCallback(async () => {
+    const [articles, estimate] = await Promise.all([
+      getOfflineArticles(),
+      getOfflineStorageEstimate(),
+    ]);
+    setOfflineArticles(articles);
+    setStorageEstimate(estimate);
+  }, []);
+
+  const loadSaved = useCallback(async () => {
+    if (activeTab === 'offline') {
+      await loadOffline();
       setLoading(false);
+      setRefreshing(false);
       return;
     }
+
+    if (!token) {
+      setLoading(false);
+      setRefreshing(false);
+      return;
+    }
+
     try {
       const items = await fetchSavedPosts(token);
       setSavedItems(items);
@@ -50,21 +81,68 @@ export default function SavedScreen() {
       setLoading(false);
       setRefreshing(false);
     }
-  };
+  }, [activeTab, token, loadOffline]);
 
   useEffect(() => {
+    setLoading(true);
     loadSaved();
-  }, [token]);
+  }, [loadSaved]);
 
-  const handleRemove = async (postId: string) => {
+  useEffect(() => {
+    loadOffline();
+    const unsubscribe = subscribeToOfflineChanges((articles) => {
+      setOfflineArticles(articles);
+      getOfflineStorageEstimate().then(setStorageEstimate);
+    });
+    return unsubscribe;
+  }, [loadOffline]);
+
+  const handleRemoveSaved = async (postId: string) => {
     if (!token) return;
     setSavedItems((prev) => prev.filter((p) => p.id !== postId));
     await togglePostSave(postId, false, token);
   };
 
-  const handleOpenItem = (item: any) => {
-    if (item.slug) {
-      router.push(`/article/${item.slug}` as any);
+  const handleRemoveOffline = (item: OfflineArticle) => {
+    Alert.alert(
+      'Eliminar descarga',
+      `¿Deseas quitar "${item.title}" del almacenamiento offline?`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Eliminar',
+          style: 'destructive',
+          onPress: async () => {
+            await removeOfflineArticle(item.slug || item.id);
+            await loadOffline();
+          },
+        },
+      ]
+    );
+  };
+
+  const handleClearAllOffline = () => {
+    if (offlineArticles.length === 0) return;
+    Alert.alert(
+      'Limpiar descargas offline',
+      '¿Deseas eliminar todos los artículos guardados para leer sin conexión?',
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: 'Limpiar Todo',
+          style: 'destructive',
+          onPress: async () => {
+            await clearOfflineArticles();
+            await loadOffline();
+          },
+        },
+      ]
+    );
+  };
+
+  const handleOpenItem = (slugOrId?: string) => {
+    if (slugOrId) {
+      router.push(`/article/${slugOrId}` as any);
     }
   };
 
@@ -78,15 +156,16 @@ export default function SavedScreen() {
           <Text style={[styles.heading, { color: colors.text }]}>Guardados</Text>
         </View>
         <Text style={[styles.subheading, { color: colors.textMuted }]}>
-          Tus noticias, opiniones y publicaciones archivadas para consultar luego
+          Tus noticias descargadas para leer offline y publicaciones archivadas
         </Text>
       </View>
 
       {/* Tabs */}
       <View style={[styles.tabsRow, { borderBottomColor: colors.border }]}>
         {[
+          { key: 'offline', label: 'Offline', icon: Download },
           { key: 'news', label: 'Noticias', icon: Newspaper },
-          { key: 'posts', label: 'Publicaciones', icon: MessageSquare },
+          { key: 'posts', label: 'Comunidad', icon: MessageSquare },
           { key: 'videos', label: 'Videos', icon: Video },
           { key: 'polls', label: 'Encuestas', icon: BarChart2 },
         ].map((tab) => {
@@ -117,12 +196,102 @@ export default function SavedScreen() {
           <ActivityIndicator size="large" color={colors.primary} />
           <Text style={[styles.loadingText, { color: colors.textMuted }]}>Cargando guardados...</Text>
         </View>
+      ) : activeTab === 'offline' ? (
+        // ==================== OFFLINE TAB ====================
+        <View style={{ flex: 1 }}>
+          {/* Offline Storage Status Bar */}
+          <View style={[styles.storageBar, { backgroundColor: colors.inputBackground, borderColor: colors.border }]}>
+            <View style={styles.storageLeft}>
+              <HardDrive size={15} color={colors.primary} style={{ marginRight: 6 }} />
+              <Text style={[styles.storageText, { color: colors.text }]}>
+                {offlineArticles.length} {offlineArticles.length === 1 ? 'artículo' : 'artículos'} • {storageEstimate} usados
+              </Text>
+            </View>
+            {offlineArticles.length > 0 && (
+              <TouchableOpacity onPress={handleClearAllOffline} hitSlop={8}>
+                <Text style={[styles.clearBtnText, { color: colors.primary }]}>Limpiar todo</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+
+          <FlatList
+            data={offlineArticles}
+            keyExtractor={(item) => String(item.id || item.slug)}
+            contentContainerStyle={styles.listPadding}
+            refreshControl={
+              <RefreshControl
+                refreshing={refreshing}
+                onRefresh={() => {
+                  setRefreshing(true);
+                  loadOffline().finally(() => setRefreshing(false));
+                }}
+                tintColor={colors.primary}
+                colors={[colors.primary]}
+              />
+            }
+            ListEmptyComponent={
+              <View style={styles.emptyBox}>
+                <Download size={42} color={colors.textMuted} />
+                <Text style={[styles.emptyTitle, { color: colors.text }]}>No hay artículos descargados</Text>
+                <Text style={[styles.emptyText, { color: colors.textMuted }]}>
+                  Pulsa el botón de descarga en la parte superior de cualquier artículo para leerlo sin conexión cuando no tengas internet.
+                </Text>
+              </View>
+            }
+            renderItem={({ item }) => (
+              <TouchableOpacity
+                style={[styles.card, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}
+                onPress={() => handleOpenItem(item.slug || item.id)}
+                activeOpacity={0.8}
+              >
+                <Image
+                  source={{
+                    uri: item.featuredImage || item.image || 'https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=300&auto=format&fit=crop&q=80',
+                  }}
+                  style={styles.cardImage}
+                />
+                <View style={styles.cardContent}>
+                  <View style={styles.catRow}>
+                    <View style={styles.offlineBadgeRow}>
+                      <Text style={[styles.categoryBadge, { color: colors.primary }]}>
+                        {item.category?.toUpperCase() || 'EDITORIAL'}
+                      </Text>
+                      <View style={styles.localDot} />
+                      <Text style={[styles.localTag, { color: '#16A34A' }]}>En dispositivo</Text>
+                    </View>
+                    <TouchableOpacity onPress={() => handleRemoveOffline(item)} hitSlop={10}>
+                      <Trash2 size={16} color={colors.textMuted} />
+                    </TouchableOpacity>
+                  </View>
+
+                  <Text style={[styles.cardTitle, { color: colors.text }]} numberOfLines={2}>
+                    {item.title}
+                  </Text>
+
+                  {item.excerpt ? (
+                    <Text style={[styles.cardExcerpt, { color: colors.textMuted }]} numberOfLines={1}>
+                      {item.excerpt}
+                    </Text>
+                  ) : null}
+
+                  <View style={styles.cardFooter}>
+                    <Clock size={12} color={colors.textMuted} style={{ marginRight: 4 }} />
+                    <Text style={[styles.cardDate, { color: colors.textMuted }]}>
+                      {item.savedAt ? `Guardado ${new Date(item.savedAt).toLocaleDateString('es-DO', { month: 'short', day: 'numeric' })}` : 'Disponible offline'}
+                    </Text>
+                  </View>
+                </View>
+              </TouchableOpacity>
+            )}
+          />
+        </View>
       ) : !token ? (
+        // ==================== NOT LOGGED IN FOR SERVER TABS ====================
         <View style={styles.emptyBox}>
           <Bookmark size={48} color={colors.textMuted} />
           <Text style={[styles.emptyTitle, { color: colors.text }]}>Inicia Sesión</Text>
           <Text style={[styles.emptyText, { color: colors.textMuted }]}>
-            Regístrate o inicia sesión para guardar artículos y consultarlos en cualquier dispositivo.
+            Regístrate o inicia sesión para sincronizar tus artículos guardados en la nube entre todos tus dispositivos.
           </Text>
           <TouchableOpacity
             style={[styles.loginBtn, { backgroundColor: colors.primary }]}
@@ -132,6 +301,7 @@ export default function SavedScreen() {
           </TouchableOpacity>
         </View>
       ) : (
+        // ==================== SERVER SAVED TABS ====================
         <FlatList
           data={savedItems}
           keyExtractor={(item) => String(item.id)}
@@ -159,21 +329,21 @@ export default function SavedScreen() {
           renderItem={({ item }) => (
             <TouchableOpacity
               style={[styles.card, { backgroundColor: colors.cardBackground, borderColor: colors.border }]}
-              onPress={() => handleOpenItem(item)}
+              onPress={() => handleOpenItem(item.slug || item.id)}
               activeOpacity={0.8}
             >
               <Image
                 source={{
-                  uri: item.coverImage || 'https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=300&auto=format&fit=crop&q=80',
+                  uri: item.coverImage || item.featuredImage || 'https://images.unsplash.com/photo-1585829365295-ab7cd400c167?w=300&auto=format&fit=crop&q=80',
                 }}
                 style={styles.cardImage}
               />
               <View style={styles.cardContent}>
                 <View style={styles.catRow}>
                   <Text style={[styles.categoryBadge, { color: colors.primary }]}>
-                    {item.category?.name || 'EDITORIAL'}
+                    {item.category?.name || item.category || 'EDITORIAL'}
                   </Text>
-                  <TouchableOpacity onPress={() => handleRemove(item.id)} hitSlop={10}>
+                  <TouchableOpacity onPress={() => handleRemoveSaved(item.id)} hitSlop={10}>
                     <Trash2 size={16} color={colors.textMuted} />
                   </TouchableOpacity>
                 </View>
@@ -222,7 +392,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     borderBottomWidth: 1,
     paddingHorizontal: 16,
-    marginTop: 6,
   },
   tabBtn: {
     paddingVertical: 10,
@@ -234,23 +403,66 @@ const styles = StyleSheet.create({
     borderBottomColor: '#DC2626',
   },
   tabLabel: {
-    fontSize: 14,
+    fontSize: 13,
     fontWeight: '700',
   },
   activeTabLabel: {
     fontWeight: '900',
   },
+  storageBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  storageLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  storageText: {
+    fontSize: 12,
+    fontWeight: '600',
+  },
+  clearBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  offlineBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  localDot: {
+    width: 3,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: '#16A34A',
+    marginHorizontal: 5,
+  },
+  localTag: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  cardExcerpt: {
+    fontSize: 12,
+    marginTop: 2,
+    marginBottom: 4,
+  },
   listPadding: {
     padding: 16,
-    paddingBottom: 40,
+    gap: 12,
   },
   card: {
     flexDirection: 'row',
-    borderRadius: 14,
+    borderRadius: 12,
     borderWidth: 1,
     overflow: 'hidden',
-    marginBottom: 12,
-    height: 100,
+    height: 104,
   },
   cardImage: {
     width: 100,
@@ -263,13 +475,12 @@ const styles = StyleSheet.create({
   },
   catRow: {
     flexDirection: 'row',
-    alignItems: 'center',
     justifyContent: 'space-between',
+    alignItems: 'center',
   },
   categoryBadge: {
     fontSize: 10,
     fontWeight: '800',
-    textTransform: 'uppercase',
     letterSpacing: 0.5,
   },
   cardTitle: {
@@ -291,25 +502,27 @@ const styles = StyleSheet.create({
   },
   loadingText: {
     marginTop: 10,
-    fontSize: 14,
+    fontSize: 13,
   },
   emptyBox: {
     flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    padding: 30,
+    paddingHorizontal: 32,
+    paddingVertical: 60,
   },
   emptyTitle: {
     fontSize: 16,
     fontWeight: '800',
     marginTop: 12,
     marginBottom: 6,
+    textAlign: 'center',
   },
   emptyText: {
     fontSize: 13,
-    textAlign: 'center',
     lineHeight: 18,
-    marginBottom: 16,
+    textAlign: 'center',
+    marginBottom: 20,
   },
   loginBtn: {
     paddingHorizontal: 24,
@@ -318,7 +531,7 @@ const styles = StyleSheet.create({
   },
   loginBtnText: {
     color: '#FFFFFF',
-    fontSize: 14,
     fontWeight: '800',
+    fontSize: 13,
   },
 });
