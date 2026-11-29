@@ -1,5 +1,15 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { fetchApi, getCmsSummary, getHomeFeed, isApiNotFound, resolvePublicRoute } from '../lib/main-design/api.js';
+import {
+  fetchApi,
+  getCmsSummary,
+  getCmsUsers,
+  getHomeFeed,
+  isApiNotFound,
+  resetCmsUserPassword,
+  resolvePublicRoute,
+  unlockCmsUser,
+  updateCmsUserStatus,
+} from '../lib/main-design/api.js';
 
 describe('public API client', () => {
   afterEach(() => {
@@ -162,5 +172,62 @@ describe('public API client', () => {
 
     await vi.advanceTimersByTimeAsync(25);
     await request;
+  });
+
+  it('fetches CMS users with query filters', async () => {
+    vi.stubEnv('API_INTERNAL_URL', 'https://api.example.test');
+    const fetchSpy = vi.fn(async (url) => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({
+        data: {
+          users: [{ id: 'user-1', email: 'test@example.com', status: 'ACTIVE', isLocked: false }],
+          meta: { total: 1, page: 1, limit: 30, totalPages: 1 },
+          stats: { total: 1, active: 1, suspended: 0, locked: 0 },
+        },
+      }),
+    }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    const result = await getCmsUsers('fake-token', { q: 'test', status: 'ACTIVE', role: 'ADMIN' });
+
+    expect(result.users).toHaveLength(1);
+    expect(result.users[0].email).toBe('test@example.com');
+    expect(fetchSpy.mock.calls[0][0]).toContain('/api/v1/cms/users?q=test&status=ACTIVE&role=ADMIN');
+  });
+
+  it('calls unlock CMS user endpoint', async () => {
+    vi.stubEnv('API_INTERNAL_URL', 'https://api.example.test');
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ data: { user: { id: 'user-1', isLocked: false }, message: 'Unlocked' } }),
+    }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    await unlockCmsUser('fake-token', 'user-1');
+    expect(fetchSpy.mock.calls[0][0]).toContain('/api/v1/cms/users/user-1/unlock');
+    expect(fetchSpy.mock.calls[0][1].method).toBe('POST');
+  });
+
+  it('calls update status and reset password endpoints', async () => {
+    vi.stubEnv('API_INTERNAL_URL', 'https://api.example.test');
+    const fetchSpy = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ data: { success: true } }),
+    }));
+    vi.stubGlobal('fetch', fetchSpy);
+
+    await updateCmsUserStatus('fake-token', 'user-1', 'SUSPENDED');
+    expect(fetchSpy.mock.calls[0][0]).toContain('/api/v1/cms/users/user-1/status');
+    expect(fetchSpy.mock.calls[0][1].method).toBe('PATCH');
+
+    await resetCmsUserPassword('fake-token', 'user-1', 'NewSecret123!');
+    expect(fetchSpy.mock.calls[1][0]).toContain('/api/v1/cms/users/user-1/reset-password');
+    expect(fetchSpy.mock.calls[1][1].method).toBe('POST');
   });
 });

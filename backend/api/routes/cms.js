@@ -1,11 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import sanitizeHtml from 'sanitize-html';
 import { z } from 'zod';
 import { ensureFeaturedMediaFromPostContent } from '../services/featured-media.js';
 import { removeLocalMediaFile, storeMediaUpload } from '../services/media-storage.js';
 import { noStoreHeaders } from '../utils/http.js';
-import { notifyEditorialPost } from '../services/notifications.js';
+import { notifyEditorialPost, sendPushToUser } from '../services/notifications.js';
 import { getGlobalLiveStreamSettings, updateGlobalLiveStreamSettings } from '../services/public-system-stats.js';
+import { hashPassword } from '../services/auth.js';
 
 const PUBLIC_SITE_URL = (process.env.NEXT_PUBLIC_SITE_URL || process.env.WEB_ORIGIN || 'https://hackeandoelsistema.net').replace(/\/+$/g, '');
 const REDIRECT_SOURCE_RESERVED_PREFIXES = ['/api/', '/_next/', '/cms/'];
@@ -102,6 +103,13 @@ const redirectsQuerySchema = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(50),
   q: z.string().trim().min(1).max(160).optional(),
   isActive: z.coerce.boolean().optional(),
+});
+const usersQuerySchema = z.object({
+  page: z.coerce.number().int().positive().default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(30),
+  q: z.string().trim().min(1).max(120).optional(),
+  status: z.enum(['ALL', 'ACTIVE', 'SUSPENDED', 'LOCKED']).default('ALL'),
+  role: z.enum(['ALL', 'ADMIN', 'EDITOR', 'AUTHOR', 'MEMBER']).default('ALL'),
 });
 const rankingQuerySchema = z.object({
   period: z.enum(['day', 'week', 'month', 'year']).default('week'),
@@ -4921,6 +4929,325 @@ export async function registerCmsRoutes(app) {
     const { id } = request.params;
     await app.prisma.communityComment.delete({ where: { id } });
     return { data: { success: true } };
+  });
+
+  // ==================== GESTOR DE USUARIOS CMS ====================
+  app.get('/api/v1/cms/users', { preHandler: app.requirePermission(['cms:read']) }, async (request, reply) => {
+    noStoreHeaders(reply);
+    const parsed = usersQuerySchema.parse(request.query || {});
+    const { page, limit, q, status, role } = parsed;
+    const take = limit;
+    const skip = (page - 1) * take;
+
+    const andConditions = [];
+
+    if (q) {
+      andConditions.push({
+        OR: [
+          { displayName: { contains: q } },
+          { username: { contains: q } },
+          { email: { contains: q } },
+        ],
+      });
+    }
+
+    if (status === 'ACTIVE') {
+      andConditions.push({ status: 'ACTIVE' });
+    } else if (status === 'SUSPENDED') {
+      andConditions.push({ status: 'SUSPENDED' });
+    } else if (status === 'LOCKED') {
+      andConditions.push({
+        OR: [
+          { lockedUntil: { gt: new Date() } },
+          { failedLoginCount: { gte: 5 } },
+        ],
+      });
+    }
+
+    if (role !== 'ALL') {
+      andConditions.push({
+        roles: {
+          some: {
+            role: {
+              name: role,
+            },
+          },
+        },
+      });
+    }
+
+    const where = andConditions.length > 0 ? { AND: andConditions } : {};
+
+    const [users, total, statsTotal, statsActive, statsSuspended, statsLocked] = await Promise.all([
+      app.prisma.user.findMany({
+        where,
+        select: {
+          id: true,
+          email: true,
+          displayName: true,
+          username: true,
+          status: true,
+          failedLoginCount: true,
+          lockedUntil: true,
+          createdAt: true,
+          lastLoginAt: true,
+          passwordChangedAt: true,
+          roles: {
+            include: {
+              role: {
+                select: { id: true, name: true, description: true },
+              },
+            },
+          },
+          profile: {
+            select: {
+              avatarUrl: true,
+              bio: true,
+              phone: true,
+              location: true,
+            },
+          },
+          avatarMedia: {
+            select: {
+              url: true,
+            },
+          },
+          _count: {
+            select: {
+              posts: true,
+              comments: true,
+              communityPosts: true,
+              communityComments: true,
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        take,
+        skip,
+      }),
+      app.prisma.user.count({ where }),
+      app.prisma.user.count(),
+      app.prisma.user.count({ where: { status: 'ACTIVE' } }),
+      app.prisma.user.count({ where: { status: 'SUSPENDED' } }),
+      app.prisma.user.count({
+        where: {
+          OR: [
+            { lockedUntil: { gt: new Date() } },
+            { failedLoginCount: { gte: 5 } },
+          ],
+        },
+      }),
+    ]);
+
+    const now = new Date();
+    const formattedUsers = users.map((u) => {
+      const isLocked = Boolean((u.lockedUntil && new Date(u.lockedUntil) > now) || (u.failedLoginCount && u.failedLoginCount >= 5));
+      return {
+        ...u,
+        isLocked,
+        roles: u.roles.map((r) => r.role?.name).filter(Boolean),
+      };
+    });
+
+    return {
+      data: {
+        users: formattedUsers,
+        meta: {
+          total,
+          page,
+          limit: take,
+          totalPages: Math.ceil(total / take) || 1,
+        },
+        stats: {
+          total: statsTotal,
+          active: statsActive,
+          suspended: statsSuspended,
+          locked: statsLocked,
+        },
+      },
+    };
+  });
+
+  app.post('/api/v1/cms/users/:id/unlock', { preHandler: app.requirePermission(['posts:manage', 'cms:write']) }, async (request, reply) => {
+    noStoreHeaders(reply);
+    const { id } = request.params;
+    const user = await app.prisma.user.findUnique({ where: { id } });
+    if (!user) {
+      throw app.httpErrors.notFound('Usuario no encontrado');
+    }
+
+    const updated = await app.prisma.user.update({
+      where: { id },
+      data: {
+        failedLoginCount: 0,
+        lockedUntil: null,
+      },
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        status: true,
+        failedLoginCount: true,
+        lockedUntil: true,
+      },
+    });
+
+    return {
+      data: {
+        user: { ...updated, isLocked: false },
+        message: 'Intentos de inicio de sesión restablecidos y bloqueo retirado.',
+      },
+    };
+  });
+
+  app.patch('/api/v1/cms/users/:id/status', { preHandler: app.requirePermission(['posts:manage', 'cms:write']) }, async (request, reply) => {
+    noStoreHeaders(reply);
+    const { id } = request.params;
+    const { status } = request.body || {};
+
+    if (!['ACTIVE', 'SUSPENDED'].includes(status)) {
+      throw app.httpErrors.badRequest('Estado inválido. Debe ser ACTIVE o SUSPENDED.');
+    }
+
+    if (request.auth?.user?.id === id && status === 'SUSPENDED') {
+      throw app.httpErrors.badRequest('No puedes suspender tu propia cuenta de administrador.');
+    }
+
+    const user = await app.prisma.user.findUnique({ where: { id } });
+    if (!user) {
+      throw app.httpErrors.notFound('Usuario no encontrado');
+    }
+
+    const updateData = { status };
+    if (status === 'ACTIVE') {
+      updateData.failedLoginCount = 0;
+      updateData.lockedUntil = null;
+    }
+
+    const updated = await app.prisma.user.update({
+      where: { id },
+      data: updateData,
+      select: {
+        id: true,
+        email: true,
+        displayName: true,
+        status: true,
+        failedLoginCount: true,
+        lockedUntil: true,
+      },
+    });
+
+    if (status === 'SUSPENDED') {
+      await app.prisma.userSession.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    }
+
+    return {
+      data: {
+        user: {
+          ...updated,
+          isLocked: Boolean((updated.lockedUntil && new Date(updated.lockedUntil) > new Date()) || (updated.failedLoginCount && updated.failedLoginCount >= 5)),
+        },
+        message: status === 'ACTIVE' ? 'Usuario activado y desbloqueado.' : 'Usuario suspendido y sesiones revocadas.',
+      },
+    };
+  });
+
+  app.post('/api/v1/cms/users/:id/reset-password', { preHandler: app.requirePermission(['posts:manage', 'cms:write']) }, async (request, reply) => {
+    noStoreHeaders(reply);
+    const { id } = request.params;
+    const { password } = request.body || {};
+
+    const user = await app.prisma.user.findUnique({ where: { id } });
+    if (!user) {
+      throw app.httpErrors.notFound('Usuario no encontrado');
+    }
+
+    let finalPassword = typeof password === 'string' && password.trim() ? password.trim() : null;
+    if (finalPassword) {
+      if (finalPassword.length < 8) {
+        throw app.httpErrors.badRequest('La contraseña debe tener al menos 8 caracteres.');
+      }
+    } else {
+      const randomPart = randomBytes(4).toString('hex').toUpperCase();
+      finalPassword = `HES-${randomPart}!${new Date().getFullYear()}`;
+    }
+
+    const passwordHash = await hashPassword(finalPassword);
+
+    await app.prisma.$transaction([
+      app.prisma.user.update({
+        where: { id },
+        data: {
+          passwordHash,
+          passwordChangedAt: new Date(),
+          failedLoginCount: 0,
+          lockedUntil: null,
+        },
+      }),
+      app.prisma.userSession.updateMany({
+        where: { userId: id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      }),
+    ]);
+
+    sendPushToUser(
+      id,
+      {
+        title: 'Seguridad Hackeando El Sistema',
+        body: 'Tu contraseña de acceso fue restablecida por un administrador. Inicia sesión con tus nuevas credenciales.',
+        data: { type: 'SECURITY_ALERT' },
+      },
+      app.prisma
+    ).catch(() => {});
+
+    return {
+      data: {
+        success: true,
+        tempPassword: finalPassword,
+        message: 'Contraseña restablecida correctamente. Todas las sesiones activas anteriores fueron cerradas.',
+      },
+    };
+  });
+
+  app.patch('/api/v1/cms/users/:id/role', { preHandler: app.requirePermission(['posts:manage', 'cms:write']) }, async (request, reply) => {
+    noStoreHeaders(reply);
+    const { id } = request.params;
+    const { role } = request.body || {};
+
+    const allowedRoles = ['ADMIN', 'EDITOR', 'AUTHOR', 'MEMBER'];
+    if (!allowedRoles.includes(role)) {
+      throw app.httpErrors.badRequest(`Rol inválido. Debe ser uno de: ${allowedRoles.join(', ')}`);
+    }
+
+    if (request.auth?.user?.id === id && role !== 'ADMIN') {
+      throw app.httpErrors.badRequest('No puedes removerte a ti mismo el rol de administrador.');
+    }
+
+    const targetRole = await app.prisma.role.findUnique({ where: { name: role } });
+    if (!targetRole) {
+      throw app.httpErrors.notFound(`El rol ${role} no existe en la base de datos.`);
+    }
+
+    await app.prisma.$transaction([
+      app.prisma.userRole.deleteMany({ where: { userId: id } }),
+      app.prisma.userRole.create({
+        data: {
+          userId: id,
+          roleId: targetRole.id,
+        },
+      }),
+    ]);
+
+    return {
+      data: {
+        success: true,
+        role: targetRole.name,
+        message: `Rol asignado correctamente a ${targetRole.name}.`,
+      },
+    };
   });
 }
 

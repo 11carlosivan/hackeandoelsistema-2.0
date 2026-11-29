@@ -1027,3 +1027,59 @@ export async function deleteCmsCommunityComment(accessToken, id) {
   });
 }
 
+// ==================== CMS USER MANAGEMENT ====================
+export async function getCmsUsers(accessToken, { q, status = 'ALL', role = 'ALL', page = 1, limit = 30 } = {}) {
+  try {
+    const params = new URLSearchParams();
+    if (q) params.set('q', q);
+    if (status && status !== 'ALL') params.set('status', status);
+    if (role && role !== 'ALL') params.set('role', role);
+    if (page) params.set('page', String(page));
+    if (limit) params.set('limit', String(limit));
+
+    const res = await fetchProtectedApi(`/api/v1/cms/users?${params.toString()}`, accessToken);
+    return {
+      users: res?.data?.users || [],
+      meta: res?.data?.meta || { total: 0, page: 1, limit: 30, totalPages: 1 },
+      stats: res?.data?.stats || { total: 0, active: 0, suspended: 0, locked: 0 },
+    };
+  } catch (error) {
+    return {
+      users: [],
+      meta: { total: 0, page: 1, limit: 30, totalPages: 1 },
+      stats: { total: 0, active: 0, suspended: 0, locked: 0 },
+      error: error.message,
+    };
+  }
+}
+
+export async function unlockCmsUser(accessToken, id) {
+  return fetchProtectedApi(`/api/v1/cms/users/${encodeURIComponent(id)}/unlock`, accessToken, {
+    method: 'POST',
+  });
+}
+
+export async function updateCmsUserStatus(accessToken, id, status) {
+  return fetchProtectedApi(`/api/v1/cms/users/${encodeURIComponent(id)}/status`, accessToken, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ status }),
+  });
+}
+
+export async function resetCmsUserPassword(accessToken, id, customPassword = null) {
+  return fetchProtectedApi(`/api/v1/cms/users/${encodeURIComponent(id)}/reset-password`, accessToken, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(customPassword ? { password: customPassword } : {}),
+  });
+}
+
+export async function updateCmsUserRole(accessToken, id, role) {
+  return fetchProtectedApi(`/api/v1/cms/users/${encodeURIComponent(id)}/role`, accessToken, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ role }),
+  });
+}
+
