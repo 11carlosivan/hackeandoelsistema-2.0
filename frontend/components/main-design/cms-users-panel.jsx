@@ -9,6 +9,7 @@ import {
   resetCmsUserPassword,
   updateCmsUserRole,
 } from '@/lib/main-design/api';
+import { getCookieValue } from './client-security';
 
 export default function CmsUsersPanel({
   initialUsers = [],
@@ -17,6 +18,7 @@ export default function CmsUsersPanel({
   accessToken,
   currentUserId = null,
 }) {
+  const getActiveToken = () => accessToken || (typeof document !== 'undefined' ? getCookieValue('hes_access_token') : '');
   const [users, setUsers] = useState(initialUsers);
   const [meta, setMeta] = useState(initialMeta);
   const [stats, setStats] = useState(initialStats);
@@ -44,7 +46,8 @@ export default function CmsUsersPanel({
   const fetchUsersList = async (targetPage = page, query = searchQuery, status = statusFilter, role = roleFilter) => {
     setIsLoading(true);
     try {
-      const res = await getCmsUsers(accessToken, {
+      const activeToken = getActiveToken();
+      const res = await getCmsUsers(activeToken, {
         q: query.trim() || undefined,
         status,
         role,
@@ -97,7 +100,7 @@ export default function CmsUsersPanel({
 
     setActionLoadingId(user.id);
     try {
-      await unlockCmsUser(accessToken, user.id);
+      await unlockCmsUser(getActiveToken(), user.id);
       setUsers((prev) =>
         prev.map((u) =>
           u.id === user.id ? { ...u, failedLoginCount: 0, lockedUntil: null, isLocked: false } : u
@@ -133,7 +136,7 @@ export default function CmsUsersPanel({
 
     setActionLoadingId(user.id);
     try {
-      await updateCmsUserStatus(accessToken, user.id, newStatus);
+      await updateCmsUserStatus(getActiveToken(), user.id, newStatus);
       setUsers((prev) =>
         prev.map((u) =>
           u.id === user.id
@@ -189,7 +192,7 @@ export default function CmsUsersPanel({
 
     setIsResetting(true);
     try {
-      const res = await resetCmsUserPassword(accessToken, resetModalUser.id, customPassword || null);
+      const res = await resetCmsUserPassword(getActiveToken(), resetModalUser.id, customPassword || null);
       const tempPass = res?.data?.tempPassword || customPassword;
       setGeneratedPasswordResult(tempPass);
 
@@ -245,7 +248,7 @@ export default function CmsUsersPanel({
 
     setIsUpdatingRole(true);
     try {
-      await updateCmsUserRole(accessToken, roleModalUser.id, selectedRole);
+      await updateCmsUserRole(getActiveToken(), roleModalUser.id, selectedRole);
       setUsers((prev) =>
         prev.map((u) => (u.id === roleModalUser.id ? { ...u, roles: [selectedRole] } : u))
       );

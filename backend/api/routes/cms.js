@@ -5003,8 +5003,6 @@ export async function registerCmsRoutes(app) {
             select: {
               avatarUrl: true,
               bio: true,
-              phone: true,
-              location: true,
             },
           },
           avatarMedia: {

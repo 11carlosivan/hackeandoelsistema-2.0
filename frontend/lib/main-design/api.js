@@ -1044,6 +1044,7 @@ export async function getCmsUsers(accessToken, { q, status = 'ALL', role = 'ALL'
       stats: res?.data?.stats || { total: 0, active: 0, suspended: 0, locked: 0 },
     };
   } catch (error) {
+    console.error('Error in getCmsUsers:', error);
     return {
       users: [],
       meta: { total: 0, page: 1, limit: 30, totalPages: 1 },
